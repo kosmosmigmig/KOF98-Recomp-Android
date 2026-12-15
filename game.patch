@@ -1,0 +1,156 @@
+--- a/src/game.c
++++ b/src/game.c
+@@ -1,5 +1,5 @@
+ /*
+- * game.c — the King of Fighters '98 (NGH-2420, AES cart) ROM set, shared
++ * game.c — the King of Fighters '98 (NGM-242, MVS cart) ROM set, shared
+  * by the player and the generator so both load the program identically.
+  */
+ #include "game.h"
+@@ -39,6 +39,24 @@
+  * the camera stopped short those positions can never be reached, so the
+  * run holds at the new wall. The corners move in with the camera. */
+ #define WIDE_PATCHES(X) \
++    X(0x090E1C, 0x0020, -1, 0, 0) \
++    X(0x090E24, 0x0020, -1, 0, 0) \
++    X(0x090E30, 0x0120, 1, 0, 0) \
++    X(0x090E38, 0x0120, 1, 0, 0) \
++    X(0x018078, 0x0020, -1, 0, 0) \
++    X(0x018080, 0x0120, 1, 0, 0) \
++    X(0x003740, 0x002B, -1, 0, 0) \
++    X(0x003744, 0x00EA, 2, 0, 0) \
++    X(0x003766, 0x002B, -1, 0, 0) \
++    X(0x00377C, 0x0115, 1, 0, 0) \
++    X(0x00379E, 0x002B, -1, 0, 0) \
++    X(0x0037A2, 0x00EA, 2, 0, 0) \
++    X(0x0037C0, 0x002B, -1, 0, 0) \
++    X(0x0037D0, 0x0115, 1, 0, 0) \
++    X(0x090E60, 0x0050, -1, 0, 0) \
++    X(0x090E64, 0x00A0, 2, 0, 0) \
++    X(0x090E90, 0x0050, -1, 0, 0) \
++    X(0x090E94, 0x00A0, 2, 0, 0) \
+     /* tile streaming window: set up (two layer kinds), then followed */ \
+     X(0x007B58, 0x0010, 1, 0, 1) X(0x007B60, 0x0160, 2, 0, 1) \
+     X(0x007BF4, 0x0010, 1, 0, 1) X(0x007BFE, 0x0150, 1, 0, 1) \
+@@ -55,21 +73,21 @@
+     X(0x0082C2, 0x000F, 1, 8, 0)   X(0x0082C6, 0x014C, 2, 8, 0) \
+     X(0x0082F2, 0x000F, 1, 8, 0)   X(0x0082F6, 0x014C, 2, 8, 0) \
+     /* camera limits, set up by each stage (the high word of 16.16 x) */ \
+-    X(0x091182, 0x0000, 1, 0, 1)   X(0x09118A, 0x01C0, -1, 0, 1) \
+-    X(0x091504, 0x0000, 1, 0, 1)   X(0x09150C, 0x01C0, -1, 0, 1) \
+-    X(0x09192A, 0x0000, 1, 0, 1)   X(0x091932, 0x01C0, -1, 0, 1) \
+-    X(0x091A6E, 0x0000, 1, 0, 1)   X(0x091A76, 0x01C0, -1, 0, 1) \
+-    X(0x0920BA, 0x0000, 1, 0, 1)   X(0x0920C2, 0x01C0, -1, 0, 1) \
+-    X(0x0922B0, 0x0000, 1, 0, 1)   X(0x0922B8, 0x01C0, -1, 0, 1) \
+-    X(0x092656, 0x0000, 1, 0, 1)   X(0x09265E, 0x01C0, -1, 0, 1) \
+-    X(0x092824, 0x0000, 1, 0, 1)   X(0x09282C, 0x01C0, -1, 0, 1) \
+-    X(0x092AE6, 0x0000, 1, 0, 1)   X(0x092AEE, 0x01C0, -1, 0, 1) \
++    X(0x091250, 0x0000, 1, 0, 1)   X(0x091258, 0x01C0, -1, 0, 1) \
++    X(0x0915D2, 0x0000, 1, 0, 1)   X(0x0915DA, 0x01C0, -1, 0, 1) \
++    X(0x0919F8, 0x0000, 1, 0, 1)   X(0x091A00, 0x01C0, -1, 0, 1) \
++    X(0x091B3C, 0x0000, 1, 0, 1)   X(0x091B44, 0x01C0, -1, 0, 1) \
++    X(0x092188, 0x0000, 1, 0, 1)   X(0x092190, 0x01C0, -1, 0, 1) \
++    X(0x09237E, 0x0000, 1, 0, 1)   X(0x092386, 0x01C0, -1, 0, 1) \
++    X(0x092724, 0x0000, 1, 0, 1)   X(0x09272C, 0x01C0, -1, 0, 1) \
++    X(0x0928F2, 0x0000, 1, 0, 1)   X(0x0928FA, 0x01C0, -1, 0, 1) \
++    X(0x092BB4, 0x0000, 1, 0, 1)   X(0x092BBC, 0x01C0, -1, 0, 1) \
+     /* stage corners, world X 32 and 736: the test, then where a carry stands */ \
+-    X(0x018098, 0x0020, 1, 0, 1)   X(0x0180A2, 0x02E0, -1, 0, 1) \
+-    X(0x025628, 0x0020, 1, 0, 1)   X(0x025636, 0x02E0, -1, 0, 1) \
+-    X(0x02571A, 0x0020, 1, 0, 1)   X(0x025728, 0x02E0, -1, 0, 1) \
+-    X(0x016B84, 0x0020, 1, 0, 1)   X(0x016B90, 0x02E0, -1, 0, 1) \
+-    X(0x016B9A, 0x0020, 1, 0, 1)   X(0x016BA6, 0x02E0, -1, 0, 1)
++    X(0x018098, 0x0020, 1, -40, 1)   X(0x0180A2, 0x02E0, -1, -40, 1) \
++    X(0x025648, 0x0020, 1, -40, 1)   X(0x025656, 0x02E0, -1, -40, 1) \
++    X(0x02573A, 0x0020, 1, -40, 1)   X(0x025748, 0x02E0, -1, -40, 1) \
++    X(0x016B84, 0x0020, 1, -40, 1)   X(0x016B90, 0x02E0, -1, -40, 1) \
++    X(0x016B9A, 0x0020, 1, -40, 1)   X(0x016BA6, 0x02E0, -1, -40, 1)
+ 
+ #define MAX_MARGIN 80
+ 
+@@ -92,6 +110,9 @@
+     size_t n = sizeof(k_wide) / sizeof(k_wide[0]);
+     (void)size;
+     if (margin <= 0) return;
++    /* With the original origin, x=-8..327 is valid. Compare signed on the
++       right to keep the leftmost eight pixels from wrapping to the right. */
++    if(screen_w==400 && prom[0x90e34]==0x63)prom[0x90e34]=0x6f;
+     for (size_t i = 0; i < n; i++) {
+         const uint8_t *p = prom + k_wide[i].addr;
+         if (((p[0] << 8) | p[1]) != k_wide[i].orig) {
+@@ -385,17 +406,13 @@
+     {NULL, NULL, 0, 0, NULL, NULL},
+ };
+ 
+-/* MAME set "kof98h", the unencrypted AES dump, plus the AES system ROM
+- * neo-po.bin from the "neogeo" set. The 1 MB P1 is the fixed
+- * $000000 area; the 4 MB P2 holds four banks for $200000. Both are stored
+- * byte-swapped. */
++/* MVS cartridge layout after local preparation. */
+ const ng_game_t k_kof98 = {
+     .name = "kof98",
+     .title = "The King of Fighters '98 - The Slugfest",
+     .prom_size = 0x500000,
+     .prom = {
+-        {"242-pn1.bin", 0x000000, 0x000000, 0x100000, 1},
+-        {"242-p2.bin",  0x000000, 0x100000, 0x400000, 1},
++        {"242-pd.bin",0,0,0x500000,0},
+     },
+     .crom_size = 0x4000000,
+     .crom_pairs = {
+@@ -405,12 +422,8 @@
+         {"242-c7.bin", "242-c8.bin"},
+     },
+     .srom = "242-s1.bin",
+-    .m1 = "242-mg1.bin",
++    .m1 = "242-m1.bin",
+     .vrom = {"242-v1.bin", "242-v2.bin", "242-v3.bin", "242-v4.bin"},
+-    /* The AES cart refuses to run on an MVS board after one attract cycle
+-     * (it leaves a flag in backup RAM), so it runs as a console. */
+-    .bios = "neo-po.bin",
+-    .aes = 1,
+     .patch = patch,
+     .live_words = k_live_words,
+     .extend = extend,
+--- a/src/main.c
++++ b/src/main.c
+@@ -13,7 +13,25 @@
+ extern const size_t ng_recomp_count;
+ #endif
+ 
++#ifdef __ANDROID__
++#include <SDL.h>
++#include "../neogeorecomp/src/rp.h"
++#include <unistd.h>
++#include <stdlib.h>
++#include <stdio.h>
++__attribute__((visibility("default"))) int SDL_main(int argc,char **argv){
++    chdir(SDL_AndroidGetInternalStoragePath());
++    if(argc>1 && !strncmp(argv[argc-1],"rp,",3)){
++     int v[16]={0};char *s=argv[--argc]+2;
++     for(int i=0;i<16 && *s==',';i++)v[i]=strtol(s+1,&s,10);
++     argv[argc]=NULL;
++     rp.mode=v[0];rp.quick=v[3];rp.filter=v[4];rp.extended=v[5];rp.panels=v[6];rp.stage=v[7]-1;rp.secret=v[8];rp.boxes=v[9];rp.data=v[10];rp.track=v[11]?v[11]+1:0;rp.bgm=v[12]*10;rp.sfx=v[13]*10;rp.pad[0]=v[14];rp.pad[1]=v[15];
++    }
++    if(argc>1 && !strcmp(argv[argc-1],"cd")){setenv("KOF_CD","1",1);argv[--argc]=NULL;}
++    SDL_Log("K98 starting with %d arguments in %s",argc,SDL_AndroidGetInternalStoragePath());
++#else
+ int main(int argc, char **argv) {
++#endif
+ #ifdef KOF98_HAVE_RECOMP
+     return ng_main(argc, argv, &k_kof98, ng_recomp_table, ng_recomp_count);
+ #else
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -112,3 +112,11 @@
+         COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:kof98> $<TARGET_FILE_DIR:kof98>
+         COMMAND_EXPAND_LISTS)
+ endif()
++if(NOT ANDROID)
++file(GLOB prof generated/*.c)
++add_executable(profiler src/main.c src/game.c ${prof})
++target_compile_definitions(profiler PRIVATE KOF98_PLAYER KOF98_HAVE_RECOMP KOF98_ASSET_DIR="assets")
++target_include_directories(profiler PRIVATE src generated)
++target_link_libraries(profiler PRIVATE neogeorecomp)
++set_source_files_properties(${prof} PROPERTIES COMPILE_OPTIONS "/Od;/bigobj")
++endif()

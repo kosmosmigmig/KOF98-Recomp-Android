@@ -1,0 +1,756 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -32,10 +32,15 @@
+ endif()
+ set(MUSASHI_GEN ${CMAKE_CURRENT_BINARY_DIR}/musashi_gen)
+ file(MAKE_DIRECTORY ${MUSASHI_GEN})
++if(ANDROID)
++    set(K98_MAKE ${CMAKE_CURRENT_SOURCE_DIR}/../host/neogeorecomp_build/m68kmake.exe)
++else()
++    set(K98_MAKE m68kmake)
++endif()
+ add_custom_command(
+     OUTPUT ${MUSASHI_GEN}/m68kops.c ${MUSASHI_GEN}/m68kops.h
+-    COMMAND m68kmake ${MUSASHI_GEN} ${NG_EXT}/musashi/m68k_in.c
+-    DEPENDS m68kmake ${NG_EXT}/musashi/m68k_in.c
++    COMMAND ${K98_MAKE} ${MUSASHI_GEN} ${NG_EXT}/musashi/m68k_in.c
++    DEPENDS ${K98_MAKE} ${NG_EXT}/musashi/m68k_in.c
+     COMMENT "Generating Musashi opcode tables")
+ 
+ add_library(musashi STATIC
+@@ -91,7 +96,7 @@
+ target_link_libraries(neogeorecomp PUBLIC musashi z80core ymfm)
+ if(TARGET SDL2::SDL2)
+     # Visible to the game's CMakeLists too, so it can ship the DLL.
+-    set_target_properties(SDL2::SDL2 PROPERTIES IMPORTED_GLOBAL TRUE)
++    # SDL2 is built in-tree on Android.
+     target_sources(neogeorecomp PRIVATE src/window_sdl.c)
+     target_compile_definitions(neogeorecomp PRIVATE NG_HAVE_SDL)
+     target_link_libraries(neogeorecomp PUBLIC SDL2::SDL2)
+--- a/src/audio.c
++++ b/src/audio.c
+@@ -191,6 +191,10 @@
+ /* ---- interface to the 68k side ---- */
+ 
+ void audio_reset(void) {
++#ifdef __ANDROID__
++    extern void rpResetMusic(void);
++    rpResetMusic();
++#endif
+     z80_init(&s_z);
+     s_z.read_byte = z_read;
+     s_z.write_byte = z_write;
+@@ -228,8 +232,17 @@
+     }
+ }
+ 
++#include <stdio.h>
++#ifdef __ANDROID__
++#include "cdmix.h"
++void rpResetMusic(void){stopCD();skipCmd=0;}
++#endif
+ void audio_command(uint8_t cmd) {
++
+     audio_sync();
++    #ifdef __ANDROID__
++    cmd=cdCommand(cmd);
++#endif
+     s_cmd = cmd;
+     s_nmi_pending = 1;
+     update_nmi();
+@@ -260,6 +273,9 @@
+         s_ring_head = (s_ring_head + 1) % RING;
+     }
+     s_ring_count -= n;
++#ifdef __ANDROID__
++    mixCD(out,n);
++#endif
+     return n;
+ }
+ 
+@@ -276,6 +292,7 @@
+         }
+ }
+ 
++extern int rpSynth(FILE*,int);
+ int audio_state_save(FILE *f) {
+     z80 z = s_z;
+     int32_t flags[4];
+@@ -290,7 +307,11 @@
+     if (fwrite(cr, 1, 2, f) != 2) return -1;
+     if (fwrite(&s_z80_clock, sizeof(s_z80_clock), 1, f) != 1) return -1;
+     if (fwrite(&s_samples_done, sizeof(s_samples_done), 1, f) != 1) return -1;
+-    return fwrite(&s_ym, sizeof(s_ym), 1, f) == 1 ? 0 : -1;
++    if(fwrite(&s_ym, sizeof(s_ym), 1, f)!=1 || rpSynth(f,1))return -1;
++#ifdef __ANDROID__
++    if(cdSnapshot(f,1))return -1;
++#endif
++    return 0;
+ }
+ 
+ int audio_state_load(FILE *f) {
+@@ -316,7 +337,10 @@
+     s_use_bios_rom = flags[0]; s_nmi_enabled = flags[1]; s_nmi_pending = flags[2]; s_nmi_line = flags[3];
+     s_cmd = cr[0]; s_reply = cr[1];
+     s_ring_head = 0; s_ring_count = 0;
+-    ym_replay();
++    if(rpSynth(f,0))return -1;
++#ifdef __ANDROID__
++    if(cdSnapshot(f,0))return -1;
++#endif
+     return 0;
+ }
+ 
+--- a/src/bus.c
++++ b/src/bus.c
+@@ -149,6 +149,10 @@
+ }
+ 
+ static void bank_write(uint32_t a, uint16_t v) {
++    if(a==0x20aaaa && (v==0x90 || v==0xf0)){
++        const uint8_t *head=(const uint8_t*)(v==0x90?"\x00\xc2\x00\xfd":"NEO-");
++        memcpy(s_board.prom+256,head,4); memcpy(s_vec_page+256,head,4);return;
++    }
+     if (a >= 0x2FFFF0 && s_board.prom_size > 0x100000) {
+         s_bank = ((uint32_t)v & 7) << 20;
+         map_bank();
+--- a/src/exec.c
++++ b/src/exec.c
+@@ -79,7 +79,22 @@
+ 
+ static int in_bank_window(uint32_t a) { a &= 0xFFFFFF; return a >= 0x200000 && a < 0x300000; }
+ 
++#ifdef __ANDROID__
++#include "private_blocks.h"
++#endif
+ static inline ng_func_t lookup(uint32_t a) {
++#ifdef __ANDROID__
++    if(a>=0x10fc00 && a<0x10fc54){
++        if((a==0x10FC00u||a==0x10FC0Cu||a==0x10FC30u)&&!memcmp(bus_wram()+0xfc00,codea,sizeof codea))return ramar_10FC00;
++        if((a==0x10FC00u||a==0x10FC18u||a==0x10FC44u||a==0x10FC4Eu)&&!memcmp(bus_wram()+0xfc00,codeb,sizeof codeb))return rambr_10FC00;
++    }
++#else
++    if(a==0x10fc00 && getenv("K98_PROFILE")){
++        int first=ng_r16(a)==0x1340;
++        FILE *out=fopen(first?"blocka.bin":"blockb.bin","wb");
++        if(out){fwrite(bus_wram()+0xfc00,1,first?84:80,out);fclose(out);}
++    }
++#endif
+     ng_func_t *s = slot(a);
+     return s ? *s : NULL;
+ }
+@@ -212,6 +227,7 @@
+     } else {
+         /* Step until control reaches code that has a native entry. */
+         note_miss(CPU.pc);
++
+         uint32_t prev = CPU.pc, start = CPU.pc;
+         uint64_t before = exec_interp_instrs;
+         while (ng_cycles < ng_next_event && !mus_stopped()) {
+@@ -367,7 +383,13 @@
+     ng_cpu.pc = ng_r32(4);
+ }
+ 
++#ifdef __ANDROID__
++#include <android/log.h>
++#endif
+ void exec_report(void) {
++#ifdef __ANDROID__
++__android_log_print(4,"K98","verified=%llu mismatches=%llu native=%llu interpreted=%llu missing=%zu",(unsigned long long)s_verify_blocks,(unsigned long long)s_verify_fails,(unsigned long long)exec_native_blocks,(unsigned long long)exec_interp_instrs,s_nmiss);
++#endif
+     uint64_t total = exec_native_blocks + exec_interp_instrs;
+     if (s_verify)
+         fprintf(stderr, "[verify] %llu blocks checked, %llu mismatches\n",
+@@ -429,9 +451,11 @@
+     if (s_replay) replay_write(a, 1, v & 0xFF); else ng_w8(a, (uint8_t)v);
+ }
+ void m68k_write_memory_16(unsigned int a, unsigned int v) {
++
+     if (s_replay) replay_write(a, 2, v & 0xFFFF); else ng_w16(a, (uint16_t)v);
+ }
+ void m68k_write_memory_32(unsigned int a, unsigned int v) {
++
+     if (!s_replay) { ng_w32(a, v); return; }
+     replay_write(a, 2, v >> 16);
+     replay_write(a + 2, 2, v & 0xFFFF);
+--- a/src/io.c
++++ b/src/io.c
+@@ -35,12 +35,12 @@
+ static uint8_t bcd(int v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
+ 
+ static uint64_t rtc_now(void) {
+-    time_t t = time(NULL);
++    time_t t = 899164800;
+     struct tm tmv;
+ #ifdef _WIN32
+-    localtime_s(&tmv, &t);
++    gmtime_s(&tmv, &t);
+ #else
+-    localtime_r(&t, &tmv);
++    gmtime_r(&t, &tmv);
+ #endif
+     return (uint64_t)bcd(tmv.tm_sec) | ((uint64_t)bcd(tmv.tm_min) << 8) |
+            ((uint64_t)bcd(tmv.tm_hour) << 16) | ((uint64_t)bcd(tmv.tm_mday) << 24) |
+@@ -143,7 +143,7 @@
+ 
+ void io_write8(uint32_t a, uint8_t v) {
+     switch (a & 0xFE0000) {
+-    case 0x300000: break;                            /* watchdog kick */
++    case 0x300000: if(a&1){extern void ng_watchdog_kick(void); ng_watchdog_kick();} break;
+     case 0x320000: if (!(a & 1)) audio_command(v); break;
+     case 0x380000:
+         if ((a & 0x7F) == 0x51) rtc_write(v);        /* other latches: LEDs, coin counters */
+@@ -152,3 +152,7 @@
+     default: break;
+     }
+ }
++
++int rpIO(FILE *f,int wr){
++ return (wr?fwrite(&s_rtc,sizeof s_rtc,1,f):fread(&s_rtc,sizeof s_rtc,1,f))!=1;
++}
+--- a/src/neogeo.c
++++ b/src/neogeo.c
+@@ -12,6 +12,10 @@
+  * of the game's ng_debug_item_t tokens) and runs once, on that frame.
+  */
+ #include "ng_internal.h"
++#include "rp.h"
++#ifdef __ANDROID__
++#include <android/log.h>
++#endif
+ #include <neogeorecomp/bus.h>
+ #include <neogeorecomp/cpu.h>
+ #include "romload.h"
+@@ -107,9 +111,13 @@
+ static dbg_ev_t *s_dbg;
+ static int s_ndbg;
+ 
++RpOptions rp={.stage=-1,.bgm=100,.sfx=100};
++int rpAction,rpStepping,rpPaused,rpTick,rpReplay,rpRecord;
++char rpNote[80];
++void rpNoteSet(const char *s){snprintf(rpNote,80,"%s",s);}
+ static const char *slot_path(void) {
+     static char path[64];
+-    snprintf(path, sizeof(path), "%s.slot", s_game && s_game->name ? s_game->name : "neogeo");
++    snprintf(path, sizeof(path), "k98-%d-%d-%d-%d.slot",ng_screen_w,rp.mode,!!getenv("KOF_CD"),rp.slot);
+     return path;
+ }
+ 
+@@ -245,12 +253,34 @@
+ 
+ /* ---- frame loop ---- */
+ 
++#define NG_WATCHDOG_CLOCKS 1622015
++
++static int64_t s_watchdog_deadline;
++
++void ng_watchdog_kick(void) { s_watchdog_deadline = ng_cycles + NG_WATCHDOG_CLOCKS; }
++
++static void watchdog_reset(void) {
++    /* A board reset: the 68k restarts from the BIOS vectors, the video and
++     * audio chips re-initialise, but work and backup RAM keep their data. */
++    ng_irq_pending = 4;
++    bus_reset();
++    lspc_reset();
++    pal_select_bank(0);
++    video_set_fix_bios(1);
++    audio_select_bios_rom(1);
++    audio_reset();
++    exec_reset();
++    ng_watchdog_kick();
++}
++
+ static void run_until(int64_t t) {
+     while (ng_cycles < t) {
+         int64_t target = t, d = lspc_timer_deadline();
+         if (d < target) target = d;
++        if (s_watchdog_deadline < target) target = s_watchdog_deadline;
+         if (target > ng_cycles) exec_run(target);
+         if (ng_cycles >= lspc_timer_deadline()) lspc_timer_fire();
++        if (ng_cycles >= s_watchdog_deadline) watchdog_reset();
+     }
+ }
+ 
+@@ -276,12 +306,12 @@
+ /* One slot, named after the game, in the current directory. The width is
+  * checked before anything is replaced: widescreen is patched into the ROM
+  * at load, so a 16:9 picture cannot be restored into a 4:3 run. */
+-int ng_state_save(void) {
+-    FILE *f = fopen(slot_path(), "wb");
++extern int rpIO(FILE*,int);
++static int writeCore(FILE *f) {
+     int32_t w = ng_screen_w, h = NG_SCREEN_H;
+     int ok;
+     if (!f) { snprintf(s_status, sizeof(s_status), "cannot save"); return -1; }
+-    ok = fwrite("NGSTATE1", 1, 8, f) == 8
++    ok = fwrite("K98RP012", 1, 8, f) == 8
+       && fwrite(&w, 4, 1, f) == 1
+       && fwrite(&h, 4, 1, f) == 1
+       && fwrite(&ng_cpu, sizeof(ng_cpu), 1, f) == 1
+@@ -291,27 +321,33 @@
+       && bus_state_save(f) == 0
+       && pal_state_save(f) == 0
+       && lspc_state_save(f) == 0
+-      && audio_state_save(f) == 0;
+-    fclose(f);
++      && audio_state_save(f) == 0 && !rpIO(f,1)
++      && fwrite(&s_watchdog_deadline,8,1,f)==1 && fwrite(&rpTick,4,1,f)==1;
++    return ok?0:-1;
++}
++int ng_state_save(void){
++    char tmp[100];snprintf(tmp,100,"%s.new",slot_path());
++    FILE *f=fopen(tmp,"wb"); if(!f)return -1;
++    int ok=!writeCore(f) && fflush(f)==0;
++    if(fclose(f)||!ok||rename(tmp,slot_path()))ok=0;
+     if (!ok) { snprintf(s_status, sizeof(s_status), "cannot save"); return -1; }
+     snprintf(s_status, sizeof(s_status), "saved");
+     fprintf(stderr, "[neogeorecomp] saved %s (%d wide)\n", slot_path(), ng_screen_w);
+     return 0;
+ }
+ 
+-int ng_state_load(void) {
+-    FILE *f = fopen(slot_path(), "rb");
++static int readCore(FILE *f) {
+     char magic[8];
+     int32_t w = 0, h = 0;
+     if (!f) { snprintf(s_status, sizeof(s_status), "no save"); return -1; }
+-    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "NGSTATE1", 8) ||
++    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "K98RP012", 8) ||
+         fread(&w, 4, 1, f) != 1 || fread(&h, 4, 1, f) != 1) {
+-        fclose(f);
++
+         snprintf(s_status, sizeof(s_status), "bad save");
+         return -1;
+     }
+     if (w != ng_screen_w || h != NG_SCREEN_H) {
+-        fclose(f);
++
+         snprintf(s_status, sizeof(s_status), "width differs");
+         fprintf(stderr, "[neogeorecomp] save is %d wide and this run is %d; not loaded\n", w, ng_screen_w);
+         return -2;
+@@ -320,12 +356,17 @@
+         fread(&ng_cycles, sizeof(ng_cycles), 1, f) != 1 ||
+         fread(&ng_frame_start, sizeof(ng_frame_start), 1, f) != 1 ||
+         fread(&ng_irq_pending, 1, 1, f) != 1 ||
+-        bus_state_load(f) || pal_state_load(f) || lspc_state_load(f) || audio_state_load(f)) {
+-        fclose(f);
++        bus_state_load(f) || pal_state_load(f) || lspc_state_load(f) || audio_state_load(f)||rpIO(f,0)||fread(&s_watchdog_deadline,8,1,f)!=1||fread(&rpTick,4,1,f)!=1) {
++
+         snprintf(s_status, sizeof(s_status), "bad save");
+         return -1;
+     }
+-    fclose(f);
++
++    return 0;
++}
++int ng_state_load(void){
++    FILE *f=fopen(slot_path(),"rb"); if(!f)return -1;
++    int err=readCore(f); fclose(f);if(err)return err;
+     snprintf(s_status, sizeof(s_status), "loaded");
+     fprintf(stderr, "[neogeorecomp] loaded %s\n", slot_path());
+     return 0;
+@@ -375,7 +416,7 @@
+ const char *ng_debug_status(void) { return s_status; }
+ 
+ static void power_on(void) {
+-    ng_cycles = 0;
++    ng_cycles = 0; ng_watchdog_kick();
+     ng_frame_start = 0;
+     bus_reset();
+     lspc_reset();
+@@ -387,6 +428,7 @@
+     ng_irq_pending = 4;        /* IRQ3 is asserted at power-on until the BIOS acks it */
+ }
+ 
++#include "session.h"
+ int ng_main(int argc, char **argv, const ng_game_t *game,
+             const ng_func_entry_t *funcs, size_t nfuncs) {
+     options_t o;
+@@ -447,19 +489,18 @@
+             (o.interp || nfuncs == 0) ? ", interpreter only" : "");
+     power_on();
+ 
+-    static int16_t samples[4096 * 2];
+-    for (long frame = 0; o.frames < 0 || frame < o.frames; frame++) {
+-        ng_input_t in;
+-        memset(&in, 0, sizeof(in));
+-        if (!platform_frame(frame == 0 ? NULL : s_fb, &in)) break;
+-        if (window_take_reset()) power_on();
+-        script_input(frame, &in);
+-        for (int i = 0; i < s_ndbg; i++)
+-            if (s_dbg[i].frame == frame) debug_run(s_dbg[i].cmd);
+-        if (s_game->before_frame) s_game->before_frame();
+-        io_set_inputs(&in);
+-        run_frame();
+-        platform_audio(samples, audio_take_samples(samples, 4096));
++    if(!sessionInit(o.headless))return 1;
++    for(long frame=0;o.frames<0||frame<o.frames;frame++){
++        ng_input_t in={0};
++        int fast=rp.quick && rpTick<1499 && !rp.net;
++        if(!fast && !platform_frame(frame==0?NULL:s_fb,&in))break;
++        if(window_take_reset()){power_on();rpTick=0;}
++        script_input(frame,&in);
++        for(int i=0;i<s_ndbg;i++)if(s_dbg[i].frame==frame)debug_run(s_dbg[i].cmd);
++        if(!sessionFrame(&in,fast,o.headless))break;
++#ifdef __ANDROID__
++        if(o.verify && (frame==6960||frame==8800||frame==3000))__android_log_print(4,"K98","width=%d frame=%ld P1=%u P2=%u hp=%u,%u power=%d timer=%d stage=%d id=%d checksum=%08x",ng_screen_w,frame,ng_r16(0x108118),ng_r16(0x108318),ng_r16(0x108238),ng_r16(0x108438),ng_r8(0x1082e3),ng_r8(0x10a83a),ng_r8(0x10a7ea),ng_r8(0x10a84e),ramHash());
++#endif
+         for (int i = 0; i < o.nshots; i++)
+             if (o.shots[i].frame == frame) {
+                 if (write_png(o.shots[i].path, s_fb, ng_screen_w, NG_SCREEN_H))
+@@ -468,7 +509,7 @@
+                     fprintf(stderr, "[neogeorecomp] frame %ld -> %s\n", frame, o.shots[i].path);
+             }
+     }
+-    platform_frame(s_fb, &(ng_input_t){0});
++    sessionEnd();
+ 
+     exec_report();
+     if (o.dump_misses) exec_dump_misses(o.dump_misses);
+--- a/src/video.c
++++ b/src/video.c
+@@ -16,6 +16,7 @@
+  * right half first; they are decoded to one byte per pixel at load time.
+  */
+ #include "ng_internal.h"
++#include "rp.h"
+ #include <stdlib.h>
+ #include <string.h>
+ #include <stdio.h>
+@@ -240,6 +241,15 @@
+     }
+ }
+ 
++/* Only relocate the MVS fight overlay. Menus and game coordinates stay intact. */
++static int hud_margin;
++int fightVisible(void) {
++    if (s_fix_use_bios) return 0;
++    const uint16_t *f = lspc_vram + 0x7000;
++    return ((f[4 * 32 + 4] & 0x0f00) == 0xb00 && (f[35 * 32 + 4] & 0x0f00) == 0xc00)
++        || ((f[18 * 32 + 4] & 0xff00) == 0xe800 && (f[21 * 32 + 4] & 0xff00) == 0xe800)
++        || ((f[1 * 32 + 27] & 0xfff) == 0xcca && (f[38 * 32 + 27] & 0xfff) == 0xce9);
++}
+ static void draw_sprites(int scanline, uint32_t *row) {
+     int x = 0, y = 0, rows = 0, zoom_y = 0, zoom_x = 0, drawn = 0;
+     /* The hardware draws 96 sprites per line. A wider screen needs more
+@@ -263,6 +273,8 @@
+         if (++drawn > max_per_line) break;
+         int sprite_line = (scanline - y) & 0x1FF;
+         int sx = screen_x(x);
++        if(hud_margin && y==24 && rows==2 && (x==8||x==24||x==40||x==264||x==280||x==296))
++            sx += x < 160 ? -hud_margin : hud_margin;
+         if (sx < ng_screen_w || sx > 0x1F0)
+             draw_column(row, n, sx, sprite_line, rows, zoom_y, zoom_x, NULL);
+         for (int e = s_extra_at[n]; e < s_extra_at[n + 1]; e++) {
+@@ -288,8 +300,24 @@
+         if (code >= tiles) continue;
+         const uint8_t *px = gfx + code * 64 + y * 8;
+         const uint32_t *pal = pens + ((e >> 12) << 4);
++        int offset=0;
++        if(hud_margin && ((map_row>=2 && map_row<=8) || (map_row>=24 && map_row<=29))){
++            if(col<18)offset=-hud_margin;
++            if(col>=22)offset=hud_margin;
++        }
++        if(rp.extended && hud_margin && (map_row==4||map_row==5)&&((col>=5&&col<=17)||(col>=22&&col<=34))){
++            int start=col<18?5:22;
++            int base=col<18?0:176;
++            int a=(col-start)*8;
++            for(int j=0;j<8;j++){
++                int x0=(a+j)*144/104,x1=(a+j+1)*144/104;
++                if(px[j])for(int x=x0;x<x1;x++)row[base+x]=pal[px[j]];
++            }
++            continue;
++        }
+         for (int i = 0; i < 8; i++)
+-            if (px[i]) row[col * 8 + i] = pal[px[i]];
++            if (px[i]) row[col * 8 + i + offset] = pal[px[i]];
++        if(offset) continue;
+         /* A solid row at either edge (a band across the screen, not text)
+          * carries on through the hidden column and the margin. */
+         if ((col == first || col == last - 1) && first == 1) {
+@@ -306,7 +334,7 @@
+ void video_render_line(int line, uint32_t *row) {
+     int scanline = line + NG_FIRST_VISIBLE;
+     uint32_t backdrop = s_pens[s_pal_bank][0xFFF];
+-    if (line == 0) collect_extra();
++    if (line == 0) {collect_extra(); hud_margin = ng_screen_w==400 && fightVisible()?40:0;}
+     for (int i = 0; i < ng_screen_w; i++) row[i] = backdrop;
+     draw_sprites(scanline, row);
+     draw_fix(scanline, row);
+--- a/src/window_sdl.c
++++ b/src/window_sdl.c
+@@ -23,6 +23,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include "font8x8_basic.h"
++#include "overlay.h"
+ 
+ static SDL_Window *s_win;
+ static SDL_Renderer *s_ren;
+@@ -120,19 +121,22 @@
+         return -1;
+     }
+     if (!s_set_loaded) settings_defaults();
++    SDL_SetHint(SDL_HINT_RENDER_VSYNC,"0");
+     s_win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+-                             ng_screen_w * scale, NG_SCREEN_H * scale, SDL_WINDOW_RESIZABLE);
++                             ng_screen_w * scale, NG_SCREEN_H * scale, SDL_WINDOW_FULLSCREEN_DESKTOP);
+     s_ren = SDL_CreateRenderer(s_win, -1, SDL_RENDERER_ACCELERATED);
+     s_tex = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
+                               ng_screen_w, NG_SCREEN_H);
++    if(!s_ren||!s_tex)return -1;
+     if (s_set.fullscreen) SDL_SetWindowFullscreen(s_win, SDL_WINDOW_FULLSCREEN_DESKTOP);
+     s_next_tick = SDL_GetPerformanceCounter();
+     /* Sound at the YM2610's own rate; SDL converts it for the device. A
+      * missing audio device leaves the game silent, not stopped. */
+     SDL_AudioSpec want = {0};
+-    want.freq = NG_AUDIO_RATE; want.format = AUDIO_S16SYS; want.channels = 2; want.samples = 1024;
++    want.freq = NG_AUDIO_RATE; want.format = AUDIO_S16SYS; want.channels = 2; want.samples = 512;
+     if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0)
+         s_audio = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
++    SDL_Log("K98 sound device %d",s_audio);
+     if (!s_audio) fprintf(stderr, "warning: no sound: %s\n", SDL_GetError());
+     /* Pads already connected arrive as device-added events. */
+     if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0)
+@@ -144,6 +148,7 @@
+     for (int p = 0; p < 2; p++) {
+         if (s_pad[p]) continue;
+         s_pad[p] = SDL_GameControllerOpen(index);
++        if(s_pad[p]) SDL_Log("K98 controller %s",SDL_GameControllerName(s_pad[p]));
+         if (s_pad[p]) fprintf(stderr, "[neogeorecomp] gamepad \"%s\" is player %d\n", SDL_GameControllerName(s_pad[p]), p + 1);
+         return;
+     }
+@@ -165,10 +170,12 @@
+     if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_DPAD_DOWN) || y > dead) *pad |= NG_DOWN;
+     if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_DPAD_LEFT) || x < -dead) *pad |= NG_LEFT;
+     if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_DPAD_RIGHT) || x > dead) *pad |= NG_RIGHT;
+-    if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_A)) *pad |= NG_A;
+-    if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_B)) *pad |= NG_B;
+-    if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_X)) *pad |= NG_C;
+-    if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_Y)) *pad |= NG_D;
++    int map=rp.pad[c==s_pad[1]];
++    for(int k=0;k<4;k++){
++        int id=(map>>(k*4))&15;
++        if(!map)id=k;
++        if(SDL_GameControllerGetButton(c,(SDL_GameControllerButton)id))*pad|=NG_A<<k;
++    }
+     if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_START)) *start = 1;
+     if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_BACK)) *select = 1;
+ }
+@@ -181,10 +188,10 @@
+     if (!s_audio) return;
+     const Uint32 bytes_per_ms = NG_AUDIO_RATE * 4 / 1000;
+     Uint32 queued = SDL_GetQueuedAudioSize(s_audio);
+-    if (queued > 120 * bytes_per_ms) return;
+-    if (queued < 30 * bytes_per_ms) {
++    if (queued > 72 * bytes_per_ms) return;
++    if (queued < 20 * bytes_per_ms) {
+         static const int16_t silence[2 * 2048];   /* 37 ms */
+-        SDL_QueueAudio(s_audio, silence, (Uint32)(30 * bytes_per_ms - queued) & ~3u);
++        SDL_QueueAudio(s_audio, silence, (Uint32)(20 * bytes_per_ms - queued) & ~3u);
+     }
+     static int16_t scaled[4096 * 2];
+     if (frames > 4096) frames = 4096;
+@@ -206,8 +213,8 @@
+     in->select2 = k[s_set.keys[1][K_SELECT]];
+     if (s_pad[0]) read_pad(s_pad[0], &in->p1, &in->start1, &in->select1);
+     if (s_pad[1]) read_pad(s_pad[1], &in->p2, &in->start2, &in->select2);
+-    in->coin1 = k[SDL_SCANCODE_5];
+-    in->coin2 = k[SDL_SCANCODE_6];
++    in->coin1 = in->select1 || (s_pad[0] && SDL_GameControllerGetButton(s_pad[0],SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) || k[SDL_SCANCODE_5];
++    in->coin2 = in->select2 || k[SDL_SCANCODE_6];
+     in->service = k[SDL_SCANCODE_9];
+     in->test = k[SDL_SCANCODE_F2];
+ }
+@@ -216,7 +223,12 @@
+  * scanlines: every source line's lower half darkened, as a CRT's gaps
+  * between lines look. */
+ static void present(const uint32_t *fb) {
+-    SDL_UpdateTexture(s_tex, NULL, fb, ng_screen_w * 4);
++    SDL_Texture *used=s_tex;
++    if(rp.filter==3){
++        if(!hq)hq=SDL_CreateTexture(s_ren,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,ng_screen_w*2,448);
++        if(hq){rpScale(fb,scaled2,ng_screen_w,224);SDL_UpdateTexture(hq,NULL,scaled2,ng_screen_w*8);used=hq;}
++    }
++    if(used==s_tex)SDL_UpdateTexture(s_tex,NULL,fb,ng_screen_w*4);
+     int ow, oh;
+     SDL_GetRendererOutputSize(s_ren, &ow, &oh);
+     SDL_Rect dst;
+@@ -225,11 +237,12 @@
+     } else {
+         dst.w = ow; dst.h = ow * NG_SCREEN_H / ng_screen_w;
+     }
++    if(ng_screen_w==320){dst.w=oh*4/3;dst.h=oh;}else if(ng_screen_w==400){dst.w=oh*16/9;dst.h=oh;}
+     dst.x = (ow - dst.w) / 2; dst.y = (oh - dst.h) / 2;
+     SDL_SetRenderDrawColor(s_ren, 0, 0, 0, 255);
+     SDL_RenderClear(s_ren);
+-    SDL_RenderCopy(s_ren, s_tex, NULL, &dst);
+-    if (s_set.scanlines && dst.h >= NG_SCREEN_H * 2) {
++    SDL_RenderCopy(s_ren, used, NULL, &dst);
++    if ((rp.filter==1||rp.filter==2) && dst.h >= NG_SCREEN_H * 2) {
+         static SDL_Rect r[NG_SCREEN_H];
+         for (int y = 0; y < NG_SCREEN_H; y++) {
+             int top = dst.y + y * dst.h / NG_SCREEN_H, bottom = dst.y + (y + 1) * dst.h / NG_SCREEN_H;
+@@ -240,12 +253,17 @@
+         SDL_SetRenderDrawColor(s_ren, 0, 0, 0, 96);
+         SDL_RenderFillRects(s_ren, r, NG_SCREEN_H);
+     }
++    if(rp.filter==2){
++        SDL_Rect mask[2048];int count=0;
++        for(int x=dst.x;x<dst.x+dst.w&&count<2048;x+=3)mask[count++]=(SDL_Rect){x,dst.y,1,dst.h};
++        SDL_SetRenderDrawColor(s_ren,0,0,12,53);SDL_RenderFillRects(s_ren,mask,count);
++    }
+     SDL_RenderPresent(s_ren);
+ }
+ 
+ /* ---- the pause menu ---- */
+ 
+-enum { M_RESUME, M_VOLUME, M_FULLSCREEN, M_SCANLINES, M_SCREEN, M_KEYS1, M_KEYS2, M_DEBUG, M_RESET, M_QUIT, M_COUNT };
++enum { M_RESUME,M_FILTER,M_BGM,M_SFX,M_TRACK,M_SLOT,M_SAVE,M_LOAD,M_REC,M_PLAY,M_BOX,M_DATA,M_STEP,M_QUIT,M_COUNT };
+ enum { EV_NONE, EV_UP, EV_DOWN, EV_LEFT, EV_RIGHT, EV_OK, EV_BACK };
+ 
+ static uint32_t s_menu_fb[NG_MAX_SCREEN_W * NG_SCREEN_H];
+@@ -275,7 +293,7 @@
+         uint32_t c = game[i];
+         s_menu_fb[i] = 0xFF000000u | (((c >> 16) & 0xFF) / 3 << 16) | (((c >> 8) & 0xFF) / 3 << 8) | ((c & 0xFF) / 3);
+     }
+-    int w = 232, h = 32 + n * 12 + 14, x = (ng_screen_w - w) / 2, y = (NG_SCREEN_H - h) / 2;
++    int w = 278, h = 32 + n * 12 + 14, x = (ng_screen_w - w) / 2, y = (NG_SCREEN_H - h) / 2;
+     box(x, y, w, h, 0xFF101828u);
+     box(x, y, w, 1, 0xFF5070C0u); box(x, y + h - 1, w, 1, 0xFF5070C0u);
+     box(x, y, 1, h, 0xFF5070C0u); box(x + w - 1, y, 1, h, 0xFF5070C0u);
+@@ -297,7 +315,7 @@
+         case SDL_SCANCODE_LEFT: return EV_LEFT;
+         case SDL_SCANCODE_RIGHT: return EV_RIGHT;
+         case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE: return EV_OK;
+-        case SDL_SCANCODE_ESCAPE: case SDL_SCANCODE_BACKSPACE: return EV_BACK;
++        case SDL_SCANCODE_AC_BACK: case SDL_SCANCODE_ESCAPE: case SDL_SCANCODE_BACKSPACE: return EV_BACK;
+         default: return EV_NONE;
+         }
+     }
+@@ -308,7 +326,7 @@
+         case SDL_CONTROLLER_BUTTON_DPAD_LEFT: return EV_LEFT;
+         case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: return EV_RIGHT;
+         case SDL_CONTROLLER_BUTTON_A: return EV_OK;
+-        case SDL_CONTROLLER_BUTTON_B: case SDL_CONTROLLER_BUTTON_GUIDE: return EV_BACK;
++        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: case SDL_CONTROLLER_BUTTON_B: case SDL_CONTROLLER_BUTTON_GUIDE: return EV_BACK;
+         default: return EV_NONE;
+         }
+     }
+@@ -394,24 +412,27 @@
+ 
+ /* Runs the menu over the paused game; returns 0 to quit. */
+ static int menu(const uint32_t *game) {
+-    int sel = 0, width_at_start = ng_screen_w;
++    int sel=0;rpPaused=0;
+     if (s_audio) { SDL_PauseAudioDevice(s_audio, 1); SDL_ClearQueuedAudio(s_audio); }
+     for (;;) {
+         char lines[M_COUNT][40];
+-        int next_width = s_set.width ? s_set.width : width_at_start;
+-        snprintf(lines[M_RESUME], 40, "Resume");
+-        snprintf(lines[M_VOLUME], 40, "Volume       < %3d%% >", s_set.volume);
+-        snprintf(lines[M_FULLSCREEN], 40, "Fullscreen   < %s >", s_set.fullscreen ? "on " : "off");
+-        snprintf(lines[M_SCANLINES], 40, "Scanlines    < %s >", s_set.scanlines ? "on " : "off");
+-        snprintf(lines[M_SCREEN], 40, "Screen       < %s >%s", next_width > NG_SCREEN_W ? "16:9" : "4:3 ",
+-                 next_width != width_at_start ? " *" : "");
+-        snprintf(lines[M_KEYS1], 40, "Player 1 keys");
+-        snprintf(lines[M_KEYS2], 40, "Player 2 keys");
+-        snprintf(lines[M_DEBUG], 40, "Debug");
+-        snprintf(lines[M_RESET], 40, "Reset");
+-        snprintf(lines[M_QUIT], 40, "Quit");
+-        draw_menu(game, "PAUSED", lines, M_COUNT, sel,
+-                  next_width != width_at_start ? "* after a restart" : "Esc resumes");
++        const char *filters[]={"Pixel","Scanlines","CRT","xBRZ 2x"};
++        snprintf(lines[M_RESUME],40,"Reprendre");
++        snprintf(lines[M_FILTER],40,"Image          < %s >",filters[rp.filter]);
++        snprintf(lines[M_BGM],40,"Musique CD     < %d%% >",rp.bgm);
++        snprintf(lines[M_SFX],40,"%s < %d%% >",getenv("KOF_CD")?"Voix et effets":"Audio MVS     ",rp.sfx);
++        if(rp.track)snprintf(lines[M_TRACK],40,"Piste CD       < %02d >",rp.track);
++        else snprintf(lines[M_TRACK],40,"Piste CD       < Auto >");
++        snprintf(lines[M_SLOT],40,"Emplacement    < %d >",rp.slot+1);
++        snprintf(lines[M_SAVE],40,"Sauvegarder");
++        snprintf(lines[M_LOAD],40,"Charger");
++        snprintf(lines[M_REC],40,rpRecord?"Arreter et garder le replay":"Nouvel enregistrement");
++        snprintf(lines[M_PLAY],40,rpReplay?"Fin de lecture":"Lire le dernier replay");
++        snprintf(lines[M_BOX],40,"Hitboxes       < %s >",rp.boxes?"Oui":"Non");
++        snprintf(lines[M_DATA],40,"Frames         < %s >",rp.data?"Oui":"Non");
++        snprintf(lines[M_STEP],40,"Avancer une image");
++        snprintf(lines[M_QUIT],40,"Retour au lanceur");
++        draw_menu(game,"PAUSE",lines,M_COUNT,sel,"R1 pour reprendre");
+         SDL_Event e;
+         if (!SDL_WaitEventTimeout(&e, 100)) continue;
+         if (e.type == SDL_QUIT) { settings_save(); return 0; }
+@@ -424,23 +445,16 @@
+         else if (step) {
+             switch (sel) {
+             case M_RESUME: if (ev == EV_OK) goto done; break;
+-            case M_VOLUME:
+-                s_set.volume += step * 10;
+-                s_set.volume = s_set.volume < 0 ? 0 : s_set.volume > 100 ? 100 : s_set.volume;
+-                break;
+-            case M_FULLSCREEN:
+-                s_set.fullscreen = !s_set.fullscreen;
+-                SDL_SetWindowFullscreen(s_win, s_set.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+-                break;
+-            case M_SCANLINES: s_set.scanlines = !s_set.scanlines; break;
+-            case M_SCREEN: s_set.width = next_width > NG_SCREEN_W ? NG_SCREEN_W : 400; break;
+-            case M_KEYS1: case M_KEYS2:
+-                if (ev == EV_OK && !keys_menu(game, sel == M_KEYS1 ? 0 : 1)) { settings_save(); return 0; }
+-                break;
+-            case M_DEBUG:
+-                if (ev == EV_OK && !debug_menu(game)) { settings_save(); return 0; }
+-                break;
+-            case M_RESET: if (ev == EV_OK) { s_reset = 1; goto done; } break;
++            case M_FILTER:rp.filter=(rp.filter+step+4)%4;break;
++            case M_BGM:rp.bgm=SDL_clamp(rp.bgm+step*5,0,100);break;
++            case M_SFX:rp.sfx=SDL_clamp(rp.sfx+step*5,0,100);break;
++            case M_TRACK:
++             if(getenv("KOF_CD")){rp.track+=step;if(rp.track==1)rp.track=step>0?2:0;if(rp.track>40)rp.track=0;if(rp.track<0)rp.track=40;rpMusic(rp.track);}break;
++            case M_SLOT:rp.slot=(rp.slot+step+3)%3;break;
++            case M_SAVE:case M_LOAD:case M_REC:case M_PLAY:if(ev==EV_OK){rpAction=sel-M_SAVE+1;goto done;}break;
++            case M_BOX:rp.boxes=!rp.boxes;break;
++            case M_DATA:rp.data=!rp.data;break;
++            case M_STEP:if(ev==EV_OK){rpPaused=1;rpStepping=1;goto done;}break;
+             case M_QUIT: if (ev == EV_OK) { settings_save(); return 0; } break;
+             }
+         }
+@@ -457,13 +471,14 @@
+     SDL_Event e;
+     while (SDL_PollEvent(&e)) {
+         if (e.type == SDL_QUIT) return false;
++        if(e.type==SDL_CONTROLLERBUTTONDOWN && e.cbutton.button==SDL_CONTROLLER_BUTTON_LEFTSTICK){rpPaused=1;rpStepping=1;}
++        if(e.type==SDL_KEYDOWN && !e.key.repeat && e.key.keysym.scancode==SDL_SCANCODE_N){rpPaused=1;rpStepping=1;}
+         if (e.type == SDL_CONTROLLERDEVICEADDED) pad_added(e.cdevice.which);
+         if (e.type == SDL_CONTROLLERDEVICEREMOVED) pad_removed(e.cdevice.which);
+-        if ((e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE && !e.key.repeat) ||
+-            (e.type == SDL_CONTROLLERBUTTONDOWN && e.cbutton.button == SDL_CONTROLLER_BUTTON_GUIDE))
++        if ((e.type == SDL_KEYDOWN && (e.key.keysym.scancode == SDL_SCANCODE_ESCAPE || e.key.keysym.scancode == SDL_SCANCODE_AC_BACK) && !e.key.repeat) ||
++            (e.type == SDL_CONTROLLERBUTTONDOWN && (e.cbutton.button == SDL_CONTROLLER_BUTTON_GUIDE || e.cbutton.button==SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)))
+             if (!menu(last)) return false;
+     }
+-    read_keys(in);
+     if (fb) present(fb);
+     /* Pace to the MVS refresh rate, 59.1856 Hz. */
+     uint64_t freq = SDL_GetPerformanceFrequency();
+@@ -471,6 +486,7 @@
+     uint64_t now = SDL_GetPerformanceCounter();
+     if (now < s_next_tick) SDL_Delay((Uint32)((s_next_tick - now) * 1000 / freq));
+     else if (now - s_next_tick > freq / 10) s_next_tick = now;
++    SDL_PumpEvents();SDL_GameControllerUpdate();read_keys(in);
+     return true;
+ }
+ 
+--- a/src/ym2610.cpp
++++ b/src/ym2610.cpp
+@@ -75,3 +75,11 @@
+ }
+ 
+ }
++#include <stdio.h>
++extern "C" int rpSynth(FILE* f,int writing){
++ std::vector<uint8_t> v;
++ if(!writing){uint32_t n=0;if(fread(&n,4,1,f)!=1||n>65536)return -1;v.resize(n);if(fread(v.data(),1,n,f)!=n)return -1;}
++ ymfm::ymfm_saved_state state(v,writing!=0);s_chip->chip.save_restore(state);
++ if(writing){uint32_t n=v.size();if(fwrite(&n,4,1,f)!=1||fwrite(v.data(),1,n,f)!=n)return -1;}
++ return 0;
++}

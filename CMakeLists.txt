@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.21)
+project(rp LANGUAGES C CXX)
+set(SDL_TEST OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+add_subdirectory(../SDL sdl)
+add_subdirectory(../neogeorecomp ng)
+file(GLOB gen ../generated/*.c)
+add_library(main SHARED ../src/main.c ../src/game.c ${gen})
+target_compile_definitions(main PRIVATE KOF98_PLAYER KOF98_HAVE_RECOMP KOF98_ASSET_DIR=".")
+target_include_directories(main PRIVATE ../src ../generated)
+target_link_libraries(main PRIVATE neogeorecomp SDL2::SDL2 log android)
+set_source_files_properties(${gen} PROPERTIES COMPILE_OPTIONS "-O1;-w")
+target_sources(neogeorecomp PRIVATE ../android/filter.cpp ../xbr/xbrz/xbrz.cpp)
+target_include_directories(neogeorecomp PRIVATE ../xbr/xbrz)
+
+target_compile_features(neogeorecomp PRIVATE cxx_std_17)
+
+target_sources(neogeorecomp PRIVATE ../rama/ramarecomp_00.c ../ramb/rambrecomp_00.c)

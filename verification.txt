@@ -1,0 +1,24 @@
+CD -39 opened
+PCM active -39
+CD 40 opened
+PCM active 40
+CD 5 opened
+PCM active 5
+CD 13 opened
+PCM active 13
+width=320 frame=3000 P1=304 P2=464 hp=103,103 power=0 timer=84 stage=4 id=0 checksum=e4ab03f8
+width=320 frame=6960 P1=256 P2=512 hp=103,103 power=0 timer=83 stage=4 id=0 checksum=7cc9379d
+width=320 frame=8800 P1=256 P2=512 hp=103,103 power=0 timer=22 stage=4 id=0 checksum=7f623560
+verified=6270761 mismatches=0 native=6270761 interpreted=0 missing=0
+CD -39 opened
+PCM active -39
+CD 40 opened
+PCM active 40
+CD 5 opened
+PCM active 5
+CD 31 opened
+PCM active 31
+width=400 frame=3000 P1=275 P2=464 hp=103,103 power=3 timer=96 stage=7 id=36 checksum=015c8e29
+width=400 frame=6960 P1=210 P2=546 hp=103,103 power=3 timer=96 stage=7 id=36 checksum=e0ba32c2
+width=400 frame=8800 P1=210 P2=546 hp=103,103 power=3 timer=96 stage=7 id=36 checksum=5dfe044e
+verified=6434138 mismatches=0 native=6434138 interpreted=0 missing=0
